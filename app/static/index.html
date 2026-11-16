@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>在线唯一约束运维平台</title>
+<style>
+  :root { --bd:#d0d7de; --bg:#f6f8fa; --ok:#1a7f37; --warn:#9a6700; --err:#cf222e; --blue:#0969da; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+         margin: 0; background: var(--bg); color: #1f2328; }
+  header { background:#24292f; color:#fff; padding:14px 24px; }
+  header h1 { margin:0; font-size:18px; }
+  header p { margin:4px 0 0; font-size:12px; color:#adbac7; }
+  main { max-width:1100px; margin:20px auto; padding:0 16px; display:grid; gap:16px; }
+  .card { background:#fff; border:1px solid var(--bd); border-radius:8px; padding:16px; }
+  .card h2 { margin:0 0 12px; font-size:15px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  button { border:1px solid var(--bd); background:#f6f8fa; border-radius:6px; padding:7px 14px;
+           cursor:pointer; font-size:13px; }
+  button:hover { background:#eef1f4; }
+  button.primary { background:var(--blue); color:#fff; border-color:var(--blue); }
+  button.danger { color:var(--err); border-color:#ffabaf; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  input, select { padding:7px 9px; border:1px solid var(--bd); border-radius:6px; font-size:13px; }
+  table { border-collapse:collapse; width:100%; font-size:12.5px; }
+  th, td { border:1px solid var(--bd); padding:6px 8px; text-align:left; vertical-align:top; }
+  th { background:#f6f8fa; }
+  code { background:#eff1f3; padding:1px 5px; border-radius:4px; font-size:12px; }
+  .pill { display:inline-block; padding:2px 9px; border-radius:999px; font-size:12px; font-weight:600; }
+  .s-pending { background:#ddf4ff; color:#0969da; }
+  .s-running { background:#fff8c5; color:#9a6700; }
+  .s-succeeded { background:#dafbe1; color:#1a7f37; }
+  .s-failed { background:#ffebe9; color:#cf222e; }
+  .s-cancelled { background:#eaeef2; color:#57606a; }
+  .muted { color:#656d76; font-size:12px; }
+  pre { background:#f6f8fa; border:1px solid var(--bd); border-radius:6px; padding:10px;
+        font-size:12px; overflow:auto; max-height:260px; margin:8px 0 0; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+  @media (max-width:860px){ .grid2 { grid-template-columns:1fr; } }
+  #toast { position:fixed; top:16px; right:16px; min-width:260px; max-width:420px; z-index:99; }
+  .toast-item { border-radius:8px; padding:10px 14px; margin-bottom:8px; color:#fff; font-size:13px;
+                box-shadow:0 4px 12px rgba(0,0,0,.15); animation:fade .2s; }
+  .t-ok { background:var(--ok);} .t-err{ background:var(--err);} .t-info{ background:var(--blue);}
+  @keyframes fade { from {opacity:0; transform:translateY(-6px);} }
+</style>
+</head>
+<body>
+<header>
+  <h1>在线唯一约束运维平台</h1>
+  <p>目标：<code style="background:#32383f">app.release_records (service_name, version)</code>
+     · CREATE INDEX CONCURRENTLY 在线构建，普通读写不阻塞 · 重启后按数据库实际产物对账</p>
+</header>
+<main>
+  <div class="card">
+    <h2>① 唯一约束任务</h2>
+    <div class="row">
+      <button class="primary" id="btn-start">启动建约束任务</button>
+      <button class="danger" id="btn-cancel">取消当前任务</button>
+      <button id="btn-refresh">刷新列表</button>
+      <span class="muted">同一表同时只受理一个进行中的任务</span>
+    </div>
+    <table style="margin-top:12px">
+      <thead><tr>
+        <th>任务 ID</th><th>状态</th><th>阶段</th><th>索引 / 约束</th>
+        <th>目录实际状态</th><th>构建进度</th><th>错误 / 时间</th>
+      </tr></thead>
+      <tbody id="task-rows"><tr><td colspan="7" class="muted">暂无任务</td></tr></tbody>
+    </table>
+  </div>
+
+  <div class="grid2">
+    <div class="card">
+      <h2>② 试写发布记录（验证普通写入不中断、约束生效后拦截重复）</h2>
+      <div class="row">
+        <input id="svc" placeholder="服务名 service_name" value="payments" style="width:150px"/>
+        <input id="ver" placeholder="版本号 version" value="1.0.0" style="width:140px"/>
+        <input id="note" placeholder="备注（可选）" style="flex:1;min-width:120px"/>
+        <button class="primary" id="btn-insert">写入一条</button>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button id="btn-writer-start">启动持续写入</button>
+        <button id="btn-writer-stop">停止持续写入</button>
+        <span id="writer-stat" class="muted"></span>
+      </div>
+      <div id="releases"></div>
+    </div>
+
+    <div class="card">
+      <h2>③ 演示数据与场景</h2>
+      <div class="row">
+        <label class="muted">数据量</label>
+        <input id="seed-rows" type="number" value="300000" style="width:120px"/>
+        <label class="muted">注入重复对</label>
+        <input id="seed-dup" type="number" value="0" style="width:90px"/>
+        <button id="btn-seed">造数据</button>
+        <button class="danger" id="btn-reset">重置（测试用）</button>
+      </div>
+      <p class="muted" style="margin:10px 0 0">
+        推荐验证：先造 30 万行再启动任务，观察 <code>pg_stat_progress_create_index</code>
+        进度期间持续写入仍成功；重启应用后任务自动对账恢复。
+        注入重复对再启动任务会得到 <b>failed</b>，且本任务遗留的 INVALID 索引被自动清除。
+      </p>
+      <pre id="detail" class="muted">点击任务行查看详情…</pre>
+    </div>
+  </div>
+</main>
+<div id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const toast = (msg, kind="info") => {
+  const el = document.createElement("div");
+  el.className = `toast-item t-${kind}`; el.textContent = msg;
+  $("#toast").appendChild(el);
+  setTimeout(() => el.remove(), 4200);
+};
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const pill = s => `<span class="pill s-${s}">${s}</span>`;
+
+async function api(path, opts={}) {
+  const r = await fetch(path, {headers:{"Content-Type":"application/json"}, ...opts});
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.detail || r.statusText);
+  return data;
+}
+
+async function loadTasks() {
+  const tasks = await api("/api/tasks");
+  const tbody = $("#task-rows");
+  if (!tasks.length) { tbody.innerHTML = `<tr><td colspan="7" class="muted">暂无任务</td></tr>`; return; }
+  tbody.innerHTML = "";
+  for (const t of tasks) {
+    let p = {};
+    try { p = await api(`/api/tasks/${t.id}/progress`); } catch {}
+    const cat = p.catalog || {};
+    const b = p.index_build || {};
+    const prog = b.phase ? `${esc(b.phase)}<br>${b.tuples_done ?? "?"}/${b.tuples_total ?? "?"} 行`
+                         : (t.status === "running" ? "（构建语句未运行/挂接阶段）" : "—");
+    const catTxt = `索引:${cat.index_exists ? (cat.index_valid ? "有效" : "INVALID") : "无"}<br>约束:${cat.constraint_exists ? "已生效" : "无"}`;
+    const tr = document.createElement("tr");
+    tr.style.cursor = "pointer";
+    tr.innerHTML = `
+      <td><code>${esc(t.id)}</code><br><span class="muted">${esc(new Date(t.created_at).toLocaleString())}</span></td>
+      <td>${pill(t.status)}${t.cancel_requested ? '<br><span class="muted">取消请求中</span>' : ""}</td>
+      <td>${esc(t.phase)}</td>
+      <td><code>${esc(t.details.index_name)}</code><br><code>${esc(t.details.constraint_name)}</code></td>
+      <td>${catTxt}</td>
+      <td>${prog}</td>
+      <td>${t.error ? `<span style="color:var(--err)">${esc(t.error)}</span>` : ""}<br><span class="muted">${esc(new Date(t.updated_at).toLocaleString())}</span></td>`;
+    tr.onclick = () => { $("#detail").textContent = JSON.stringify(p, null, 2); };
+    tbody.appendChild(tr);
+  }
+}
+
+async function loadReleases() {
+  const d = await api("/api/releases?limit=8");
+  $("#releases").innerHTML =
+    `<p class="muted" style="margin:10px 0 4px">表内共 ${d.total} 行，最近写入：</p>
+     <table><thead><tr><th>id</th><th>service_name</th><th>version</th><th>note</th></tr></thead>
+     <tbody>${d.items.map(r => `<tr><td>${r.id}</td><td>${esc(r.service_name)}</td>
+       <td>${esc(r.version)}</td><td>${esc(r.note||"")}</td></tr>`).join("") ||
+       `<tr><td colspan="4" class="muted">空表</td></tr>`}</tbody></table>`;
+}
+async function loadWriter() {
+  const w = await api("/api/writer");
+  $("#writer-stat").textContent =
+    `持续写入: ${w.running ? "运行中" : "停止"} · 成功 ${w.inserted_ok} · 重复被拒 ${w.rejected_duplicate} · 错误 ${w.errors}`;
+}
+
+$("#btn-start").onclick = async () => {
+  try { const t = await api("/api/tasks", {method:"POST"});
+    toast(`任务已启动 ${t.task_id}`, "ok"); await loadTasks();
+  } catch (e) { toast(e.message, "err"); }
+};
+$("#btn-cancel").onclick = async () => {
+  const rows = await api("/api/tasks");
+  const active = rows.find(t => ["pending","running"].includes(t.status));
+  if (!active) return toast("没有进行中的任务", "info");
+  try { await api(`/api/tasks/${active.id}/cancel`, {method:"POST"});
+    toast("已请求取消，工作线程将中断构建并清理遗留索引", "info");
+  } catch (e) { toast(e.message, "err"); }
+};
+$("#btn-refresh").onclick = () => loadTasks().catch(e=>toast(e.message,"err"));
+$("#btn-insert").onclick = async () => {
+  try { await api("/api/releases", {method:"POST",
+      body: JSON.stringify({service_name:$("#svc").value.trim(), version:$("#ver").value.trim(),
+                            note:$("#note").value.trim() || null})});
+    toast("写入成功", "ok"); loadReleases();
+  } catch (e) { toast(e.message, "err"); }
+};
+$("#btn-writer-start").onclick = async () => {
+  await api("/api/writer/start", {method:"POST", body: JSON.stringify({interval_seconds:0.05})});
+  toast("持续写入已启动", "ok");
+};
+$("#btn-writer-stop").onclick = async () => { await api("/api/writer/stop", {method:"POST"}); };
+$("#btn-seed").onclick = async () => {
+  try { const d = await api("/api/admin/seed", {method:"POST", body: JSON.stringify(
+      {rows: Number($("#seed-rows").value), duplicates: Number($("#seed-dup").value)})});
+    toast(`已造数据，表内共 ${d.total_rows} 行`, "ok"); loadReleases();
+  } catch (e) { toast(e.message, "err"); }
+};
+$("#btn-reset").onclick = async () => {
+  await api("/api/admin/reset", {method:"POST"});
+  toast("已重置数据与任务产物", "info"); loadTasks(); loadReleases();
+};
+
+loadTasks(); loadReleases(); loadWriter();
+setInterval(() => { loadTasks(); loadWriter(); }, 2000);
+setInterval(loadReleases, 5000);
+</script>
+</body>
+</html>
